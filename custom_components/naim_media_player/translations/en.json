@@ -36,10 +36,13 @@
       "step": {
           "init": {
               "title": "Configure Sources",
-              "description": "Select which input sources to show for {device_name}.",
+              "description": "Select which input sources to show for {device_name}.\n\nPoll settings control how hard Home Assistant queries the device. The Naim's control server shares its processor with its audio pipeline, so frequent polling can degrade streaming playback. Defaults: 60s, power + nowplaying, push on.",
               "data": {
                   "sources": "Available Sources",
-                  "volume_step": "Volume Step % (1–20)"
+                  "volume_step": "Volume Step % (1–20)",
+                  "poll_interval": "Poll interval, seconds (0 = no scheduled polling)",
+                  "poll_endpoints": "Endpoints to poll repeatedly (levels is always read once at startup, so it is not needed here while NDX2 output is fixed)",
+                  "push_enabled": "Enable push updates (live metadata via port 4545)"
               }
           }
       },

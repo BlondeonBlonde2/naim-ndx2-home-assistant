@@ -16,6 +16,7 @@ from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
+    BooleanSelector,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -25,6 +26,9 @@ from homeassistant.helpers.selector import (
 )
 
 from .const import (
+    CONF_POLL_ENDPOINTS,
+    CONF_POLL_INTERVAL,
+    CONF_PUSH_ENABLED,
     CONF_SERIAL,
     CONF_SOURCES,
     CONF_VOLUME_STEP,
@@ -32,8 +36,14 @@ from .const import (
     DEFAULT_HTTP_PORT,
     DEFAULT_IP,
     DEFAULT_NAME,
+    DEFAULT_POLL_ENDPOINTS,
+    DEFAULT_POLL_INTERVAL,
+    DEFAULT_PUSH_ENABLED,
     DEFAULT_VOLUME_STEP,
     DOMAIN,
+    MAX_POLL_INTERVAL,
+    MIN_POLL_INTERVAL,
+    POLL_ENDPOINT_OPTIONS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -42,6 +52,26 @@ _LOGGER = logging.getLogger(__name__)
 # flows. Wrap it in vol.All(..., vol.Coerce(int)) in a schema to reject/coerce
 # fractional input server-side.
 VOLUME_STEP_SELECTOR = NumberSelector(NumberSelectorConfig(min=1, max=20, step=1, mode=NumberSelectorMode.BOX))
+
+# Poll interval in seconds. 0 disables scheduled polling; see const.py for why this
+# is configurable at all.
+POLL_INTERVAL_SELECTOR = NumberSelector(
+    NumberSelectorConfig(
+        min=MIN_POLL_INTERVAL,
+        max=MAX_POLL_INTERVAL,
+        step=1,
+        mode=NumberSelectorMode.BOX,
+    )
+)
+
+
+def _get_option(config_entry: config_entries.ConfigEntry, key: str, default):
+    """Return an option, preferring options over data, then the default.
+
+    Entries created before a key existed carry `options: {}`, so a bare
+    `options.get(key)` would yield None rather than the intended default.
+    """
+    return config_entry.options.get(key, config_entry.data.get(key, default))
 
 # Note: IP validation is done manually after form submission because custom
 # validator functions cannot be serialized for the frontend.
@@ -295,6 +325,15 @@ class NaimOptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             data = {
                 CONF_VOLUME_STEP: int(user_input.get(CONF_VOLUME_STEP, _get_volume_step(self._config_entry))),
+                CONF_POLL_INTERVAL: int(
+                    user_input.get(CONF_POLL_INTERVAL, _get_option(self._config_entry, CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL))
+                ),
+                CONF_POLL_ENDPOINTS: list(
+                    user_input.get(CONF_POLL_ENDPOINTS, _get_option(self._config_entry, CONF_POLL_ENDPOINTS, DEFAULT_POLL_ENDPOINTS))
+                ),
+                CONF_PUSH_ENABLED: bool(
+                    user_input.get(CONF_PUSH_ENABLED, _get_option(self._config_entry, CONF_PUSH_ENABLED, DEFAULT_PUSH_ENABLED))
+                ),
             }
 
             if device_reachable:
@@ -328,6 +367,37 @@ class NaimOptionsFlow(config_entries.OptionsFlow):
         schema_dict[vol.Required(CONF_VOLUME_STEP, default=current_volume_step)] = vol.All(
             VOLUME_STEP_SELECTOR, vol.Coerce(int)
         )
+
+        # Poll / push controls. These exist because the device's control server shares
+        # its SoC with its audio pipeline, so the traffic this integration generates is
+        # audible — see const.py and
+        # ~/.kiro/homelab/steering/ndx2-streaming-polling-plan-2026-09-27.md.
+        schema_dict[
+            vol.Required(
+                CONF_POLL_INTERVAL,
+                default=_get_option(self._config_entry, CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL),
+            )
+        ] = vol.All(POLL_INTERVAL_SELECTOR, vol.Coerce(int))
+        schema_dict[
+            vol.Optional(
+                CONF_POLL_ENDPOINTS,
+                default=list(
+                    _get_option(self._config_entry, CONF_POLL_ENDPOINTS, DEFAULT_POLL_ENDPOINTS)
+                ),
+            )
+        ] = SelectSelector(
+            SelectSelectorConfig(
+                options=POLL_ENDPOINT_OPTIONS,
+                multiple=True,
+                mode=SelectSelectorMode.LIST,
+            )
+        )
+        schema_dict[
+            vol.Required(
+                CONF_PUSH_ENABLED,
+                default=_get_option(self._config_entry, CONF_PUSH_ENABLED, DEFAULT_PUSH_ENABLED),
+            )
+        ] = BooleanSelector()
 
         return self.async_show_form(
             step_id="init",

@@ -10,29 +10,47 @@ from homeassistant.components.media_player import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_IP_ADDRESS, CONF_NAME
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.event import async_track_time_interval
 
 from .client import NaimClient
 from .const import (
+    CONF_POLL_ENDPOINTS,
+    CONF_POLL_INTERVAL,
+    CONF_PUSH_ENABLED,
     CONF_SERIAL,
     CONF_SOURCES,
     CONF_VOLUME_STEP,
     DEFAULT_HTTP_PORT,
     DEFAULT_MODEL,
     DEFAULT_NAME,
+    DEFAULT_POLL_ENDPOINTS,
+    DEFAULT_POLL_INTERVAL,
     DEFAULT_PORT,
+    DEFAULT_PUSH_ENABLED,
     DEFAULT_VOLUME_STEP,
     DOMAIN,
+    STARTUP_POLL_ENDPOINTS,
 )
 from .state import NaimPlayerState
 
 _LOGGER = logging.getLogger(__name__)
 
-# power_state has no push channel — the WebSocket streams nowplaying heartbeats
-# continuously even while the device is in standby, so polling /power is the only
-# way to detect an externally-triggered power-on (e.g. via Spotify Connect).
-SCAN_INTERVAL = timedelta(seconds=3)
+# This entity does NOT use Home Assistant's SCAN_INTERVAL polling. It used to poll
+# every 3 seconds, which held the device at ~60 HTTP requests/minute while playing
+# and was implicated in Qobuz/Tidal Connect audio degradation — see
+# ~/.kiro/homelab/steering/ndx2-streaming-polling-plan-2026-09-27.md.
+#
+# Polling is now driven by async_track_time_interval at a configurable interval
+# (default 60s) so it can be retuned or switched off from the UI without a code
+# change, and so an interval of 0 means "no scheduled polling at all" — something a
+# module-level SCAN_INTERVAL cannot express.
+#
+# power_state still has no push channel: the WebSocket streams nowplaying heartbeats
+# continuously even while the device is in standby, so polling /power remains the
+# only way to detect an externally-triggered power-on (e.g. via Spotify Connect).
+# The `state` property below covers the gap between such an event and the next poll.
 
 
 async def async_setup_entry(
@@ -44,21 +62,49 @@ async def async_setup_entry(
     ip_address = entry.data[CONF_IP_ADDRESS]
     name = entry.data.get(CONF_NAME, DEFAULT_NAME)
     entity_id = entry.data.get("entity_id")
-    volume_step = entry.options.get(
-        CONF_VOLUME_STEP,
-        entry.data.get(CONF_VOLUME_STEP, DEFAULT_VOLUME_STEP),
-    )
+
+    def _option(key: str, default):
+        """Read an option, preferring options over data, then the default.
+
+        Existing entries predate these keys and carry `options: {}`, so a bare
+        `entry.options.get(key)` would yield None rather than the default.
+        """
+        return entry.options.get(key, entry.data.get(key, default))
+
+    volume_step = _option(CONF_VOLUME_STEP, DEFAULT_VOLUME_STEP)
     sources = entry.options.get(CONF_SOURCES) or entry.data.get(CONF_SOURCES)
     serial = entry.data.get(CONF_SERIAL)
+    poll_interval = _option(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL)
+    poll_endpoints = _option(CONF_POLL_ENDPOINTS, DEFAULT_POLL_ENDPOINTS)
+    push_enabled = _option(CONF_PUSH_ENABLED, DEFAULT_PUSH_ENABLED)
 
     async_add_entities(
-        [NaimPlayer(hass, name, ip_address, entity_id, volume_step, sources, serial, entry.unique_id)],
+        [
+            NaimPlayer(
+                hass,
+                name,
+                ip_address,
+                entity_id,
+                volume_step,
+                sources,
+                serial,
+                entry.unique_id,
+                poll_interval=poll_interval,
+                poll_endpoints=poll_endpoints,
+                push_enabled=push_enabled,
+            )
+        ],
         True,
     )
 
 
 class NaimPlayer(MediaPlayerEntity):
     """Thin Home Assistant entity adapter for Naim devices."""
+
+    # Polling is driven by async_track_time_interval in async_added_to_hass rather
+    # than Home Assistant's scan-interval loop, so the cadence is configurable and
+    # can be switched off entirely — see the module comment above.
+    _attr_should_poll = False
 
     _attr_supported_features = (
         MediaPlayerEntityFeature.PAUSE
@@ -96,6 +142,9 @@ class NaimPlayer(MediaPlayerEntity):
         sources: dict[str, str] | None = None,
         serial: str | None = None,
         unique_id: str | None = None,
+        poll_interval: int = DEFAULT_POLL_INTERVAL,
+        poll_endpoints: list[str] | None = None,
+        push_enabled: bool = DEFAULT_PUSH_ENABLED,
     ) -> None:
         """Initialize the media player.
 
@@ -110,6 +159,9 @@ class NaimPlayer(MediaPlayerEntity):
         self._attr_name = name
         self._ip_address = ip_address
         self._volume_step = volume_step / 100
+        self._poll_interval = max(0, int(poll_interval))
+        self._push_enabled = bool(push_enabled)
+        self._poll_unsub: CALLBACK_TYPE | None = None
 
         if entity_id:
             self.entity_id = f"media_player.{entity_id}"
@@ -129,6 +181,10 @@ class NaimPlayer(MediaPlayerEntity):
         self._source_map = sources if sources else self.DEFAULT_SOURCE_MAP.copy()
         self._source_list = list(self._source_map.keys())
         self._input_names = {input_id: name for name, input_id in self._source_map.items()}
+        recurring = list(poll_endpoints if poll_endpoints is not None else DEFAULT_POLL_ENDPOINTS)
+        # Startup reads the recurring set plus the one-shot extras, so a value that is
+        # constant by design is learned once instead of polled forever.
+        self._startup_poll_endpoints = frozenset(recurring) | frozenset(STARTUP_POLL_ENDPOINTS)
         self._state = NaimPlayerState(
             on_change=self._write_state_when_registered,
             debounce_timeout=2.0,
@@ -139,6 +195,15 @@ class NaimPlayer(MediaPlayerEntity):
             http_port=DEFAULT_HTTP_PORT,
             ws_port=DEFAULT_PORT,
             state=self._state,
+            poll_endpoints=recurring,
+        )
+        _LOGGER.debug(
+            "Naim %s: poll_interval=%ss recurring=%s startup=%s push=%s",
+            name,
+            self._poll_interval,
+            sorted(recurring),
+            sorted(self._startup_poll_endpoints),
+            self._push_enabled,
         )
 
     def _write_state_when_registered(self) -> None:
@@ -152,8 +217,26 @@ class NaimPlayer(MediaPlayerEntity):
         self.async_write_ha_state()
 
     async def async_added_to_hass(self) -> None:
-        """Start push updates when Home Assistant adds the entity."""
-        await self._client.start_websocket()
+        """Start the push channel and the poll timer, as configured."""
+        if self._push_enabled:
+            await self._client.start_websocket()
+        else:
+            _LOGGER.debug("Naim %s: push socket disabled by configuration", self._attr_name)
+
+        if self._poll_interval > 0:
+            self._poll_unsub = async_track_time_interval(
+                self.hass,
+                self._async_scheduled_poll,
+                timedelta(seconds=self._poll_interval),
+            )
+        else:
+            _LOGGER.debug(
+                "Naim %s: scheduled HTTP polling disabled (interval 0)", self._attr_name
+            )
+
+    async def _async_scheduled_poll(self, _now) -> None:
+        """Poll the device on the configured interval."""
+        await self._client.poll_state()
 
     @property
     def available(self) -> bool:
@@ -166,8 +249,26 @@ class NaimPlayer(MediaPlayerEntity):
 
     @property
     def state(self) -> MediaPlayerState | None:
-        """Return the current state."""
-        return self._state.state
+        """Return the current state, preferring a live pushed transport state.
+
+        `power_state` has no push channel, so under a slow poll it can be up to one
+        interval stale — and it is initialised to OFF. A stream started outside Home
+        Assistant (Qobuz/Tidal Connect from the phone, which is the normal case here)
+        would therefore read OFF, greying out the dashboard's transport controls while
+        music is audibly playing.
+
+        A push channel that is *currently connected* and reporting playing/paused is
+        proof the device is on, so it wins. The `connected` guard is what keeps this
+        honest: a last-known "playing" can never outlive the socket that reported it,
+        so a device powered off behind our back falls back to `power_state` as soon as
+        the socket drops rather than being reported as playing forever.
+        """
+        state = self._state.state
+        if state == MediaPlayerState.OFF and self._client.connected:
+            pushed = self._state.playing_state
+            if pushed in (MediaPlayerState.PLAYING, MediaPlayerState.PAUSED):
+                return pushed
+        return state
 
     @property
     def volume_level(self) -> float:
@@ -233,8 +334,14 @@ class NaimPlayer(MediaPlayerEntity):
         return self._state.media_info.image_url
 
     async def async_update(self) -> None:
-        """Poll current device state."""
-        await self._client.poll_state()
+        """Poll current device state.
+
+        Called once by `update_before_add` and by any manual
+        `homeassistant.update_entity`, so it reads the wider startup set — the
+        recurring endpoints plus `/levels`, whose value is a constant on this install
+        (fixed output into the SUPERNAIT 3) and is therefore not polled repeatedly.
+        """
+        await self._client.poll_state(self._startup_poll_endpoints)
 
     async def async_turn_on(self) -> None:
         """Turn on the device."""
@@ -298,5 +405,8 @@ class NaimPlayer(MediaPlayerEntity):
             await self._client.select_input(self._source_map[source])
 
     async def async_will_remove_from_hass(self) -> None:
-        """Clean up the WebSocket connection."""
+        """Cancel the poll timer and clean up the WebSocket connection."""
+        if self._poll_unsub is not None:
+            self._poll_unsub()
+            self._poll_unsub = None
         await self._client.stop_websocket()

@@ -5,6 +5,7 @@ import contextlib
 import json
 import logging
 import random
+from collections.abc import Iterable
 from typing import Any
 
 import aiohttp
@@ -12,6 +13,12 @@ from homeassistant.components.media_player import MediaPlayerState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
+from .const import (
+    DEFAULT_POLL_ENDPOINTS,
+    POLL_LEVELS,
+    POLL_NOWPLAYING,
+    POLL_POWER,
+)
 from .exceptions import NaimConnectionError
 from .state import NaimPlayerState, transport_int_to_ha_state, transport_string_to_ha_state
 
@@ -41,6 +48,7 @@ class NaimClient:
         request_timeout: float = 10.0,
         max_retries: int = 3,
         ws_reconnect_interval: float = 5,
+        poll_endpoints: Iterable[str] | None = None,
     ) -> None:
         """Initialize the client."""
         self._hass = hass
@@ -52,6 +60,9 @@ class NaimClient:
         self._request_timeout = request_timeout
         self._max_retries = max_retries
         self._ws_reconnect_interval = ws_reconnect_interval
+        self._poll_endpoints = frozenset(
+            poll_endpoints if poll_endpoints is not None else DEFAULT_POLL_ENDPOINTS
+        )
         self._ws_task: asyncio.Task | None = None
         self._connected = False
         self._buffer = ""
@@ -106,68 +117,116 @@ class NaimClient:
         """Seek the current track. The device takes milliseconds."""
         await self.send_command("nowplaying", "seek", position=position_ms)
 
-    async def poll_state(self) -> None:
-        """Fetch full device state via HTTP and write it to state.
+    async def poll_state(self, endpoints: Iterable[str] | None = None) -> None:
+        """Fetch device state via HTTP for the given endpoints and write it to state.
+
+        `endpoints` defaults to the configured recurring set; pass an explicit set for
+        a one-off wider read (the entity does this once at startup to pick up
+        `/levels`, which is a constant on this install and so is not polled).
 
         Uses a single-attempt request path so a poll never blocks
         async_update for the full retry/backoff duration on an
         unreachable device; nowplaying and levels/room are fetched
         concurrently to keep polling fast.
+
+        Which endpoints are fetched is configurable because the device's control
+        server shares its SoC with its audio pipeline — see the rationale in
+        const.py. Every block below is guarded twice: a *disabled* endpoint is never
+        written, and a *failed* endpoint is never written either. Both matter because
+        the push socket also supplies the nowplaying fields, so writing None over
+        them would clear live metadata rather than refresh it.
         """
-        power = await self._get_json_safe("power", single_attempt=True)
-        if power is None:
-            await self._state.update(source="poll", available=False)
+        active = frozenset(endpoints) if endpoints is not None else self._poll_endpoints
+        if not active:
             return
 
-        await self._state.update(source="poll", available=True)
+        want_power = POLL_POWER in active
+        want_nowplaying = POLL_NOWPLAYING in active
+        want_levels = POLL_LEVELS in active
 
-        if power.get("system") == "lona":
-            await self._state.update(source="poll", power_state=MediaPlayerState.OFF)
+        updates: dict[str, Any] = {}
+
+        if want_power:
+            power = await self._get_json_safe("power", single_attempt=True)
+            if power is None:
+                await self._state.update(source="poll", available=False)
+                return
+
+            await self._state.update(source="poll", available=True)
+
+            if power.get("system") == "lona":
+                await self._state.update(source="poll", power_state=MediaPlayerState.OFF)
+                return
+
+            # Reaching here means /power answered with something other than standby.
+            updates["power_state"] = MediaPlayerState.ON
+
+        if not (want_nowplaying or want_levels):
+            if updates:
+                await self._state.update(source="poll", **updates)
             return
 
-        nowplaying, levels = await asyncio.gather(
-            self._get_json_safe("nowplaying", single_attempt=True),
-            self._get_json_safe("levels/room", single_attempt=True),
+        requested: list[tuple[str, str]] = []
+        if want_nowplaying:
+            requested.append((POLL_NOWPLAYING, "nowplaying"))
+        if want_levels:
+            requested.append((POLL_LEVELS, "levels/room"))
+
+        responses = await asyncio.gather(
+            *(self._get_json_safe(path, single_attempt=True) for _key, path in requested)
         )
-        nowplaying = nowplaying or {}
-        levels = levels or {}
+        # Keep None (request failed) distinct from {} (answered, no such field).
+        fetched: dict[str, dict[str, Any] | None] = {
+            key: response for (key, _path), response in zip(requested, responses)
+        }
+        nowplaying = fetched.get(POLL_NOWPLAYING)
+        levels = fetched.get(POLL_LEVELS)
 
-        playing_state = transport_int_to_ha_state(nowplaying.get("transportState"))
-        updates: dict[str, Any] = {
-            "power_state": MediaPlayerState.ON,
-            "playing_state": playing_state,
-            "artist": nowplaying.get("artistName"),
-            "album": nowplaying.get("albumName"),
+        if not want_power:
+            # With /power not polled, these fetches are the only liveness signal.
+            if all(response is None for response in fetched.values()):
+                await self._state.update(source="poll", available=False)
+                return
+            updates["available"] = True
+
+        if nowplaying is not None:
+            updates["playing_state"] = transport_int_to_ha_state(nowplaying.get("transportState"))
+            updates["artist"] = nowplaying.get("artistName")
+            updates["album"] = nowplaying.get("albumName")
             # The HTTP API reports these as millisecond strings and the WebSocket
             # reports the same values as millisecond numbers. Both channels must
             # write seconds, or each poll flips the value and the next WebSocket
             # message flips it back.
-            "duration": _ms_to_seconds(nowplaying.get("duration")),
-            "position": _ms_to_seconds(nowplaying.get("transportPosition")),
-            "image_url": nowplaying.get("artwork"),
-        }
+            updates["duration"] = _ms_to_seconds(nowplaying.get("duration"))
+            updates["position"] = _ms_to_seconds(nowplaying.get("transportPosition"))
+            updates["image_url"] = nowplaying.get("artwork")
 
-        # Passive inputs (Analogue, etc.) have no real track metadata, and the
-        # device's nowplaying response intermittently omits "title" between polls
-        # even while the source is unchanged — writing that through flickered the
-        # displayed title on and off every ~3s. Only clear it when the source has
-        # actually changed.
-        title = nowplaying.get("title")
-        raw_source = nowplaying.get("source")
-        if title or (raw_source is not None and raw_source != self._state.source):
-            updates["title"] = title
+            # Passive inputs (Analogue, etc.) have no real track metadata, and the
+            # device's nowplaying response intermittently omits "title" between polls
+            # even while the source is unchanged — writing that through flickered the
+            # displayed title on and off every ~3s. Only clear it when the source has
+            # actually changed.
+            title = nowplaying.get("title")
+            raw_source = nowplaying.get("source")
+            if title or (raw_source is not None and raw_source != self._state.source):
+                updates["title"] = title
 
-        if "volume" in levels:
-            with contextlib.suppress(TypeError, ValueError):
-                updates["volume"] = int(levels["volume"]) / 100
-        if "mute" in levels:
-            with contextlib.suppress(TypeError, ValueError):
-                updates["muted"] = bool(int(levels["mute"]))
-        # `source` is the device's canonical input path ("inputs/hdmi"); the entity
-        # maps it to the configured name. The poll is its only writer — a second
-        # writer guessing a name from the WebSocket payload made the two disagree.
-        if nowplaying.get("source"):
-            updates["source_name"] = nowplaying["source"]
+            # `source` is the device's canonical input path ("inputs/hdmi"); the entity
+            # maps it to the configured name. The poll is its only writer — a second
+            # writer guessing a name from the WebSocket payload made the two disagree.
+            # This is why /nowplaying stays on the slow poll rather than being dropped:
+            # during Qobuz/Tidal Connect the device reports `inputs/qobuz`, and an
+            # optimistic guess would assert a source the device is not on.
+            if nowplaying.get("source"):
+                updates["source_name"] = nowplaying["source"]
+
+        if levels is not None:
+            if "volume" in levels:
+                with contextlib.suppress(TypeError, ValueError):
+                    updates["volume"] = int(levels["volume"]) / 100
+            if "mute" in levels:
+                with contextlib.suppress(TypeError, ValueError):
+                    updates["muted"] = bool(int(levels["mute"]))
 
         await self._state.update(source="poll", **updates)
 
