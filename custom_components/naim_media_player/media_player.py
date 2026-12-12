@@ -120,16 +120,18 @@ class NaimPlayer(MediaPlayerEntity):
         | MediaPlayerEntityFeature.SEEK
     )
 
+    # NDX2 defaults (fork, 2026-12-12): the selectable inputs (`selectable` == "1") an NDX2 reports on
+    # GET :15081/inputs, keyed by the device name - the same rule async_get_available_inputs() applies.
+    # Only used when the config entry carries no sources.
     DEFAULT_SOURCE_MAP = {
-        "Analog 1": "ana1",
         "Digital 1": "dig1",
         "Digital 2": "dig2",
         "Digital 3": "dig3",
+        "Digital 4": "dig4",
+        "Internet Radio": "radio",
         "Bluetooth": "bluetooth",
-        "Web Radio": "radio",
         "Spotify": "spotify",
-        "Roon": "roon",
-        "HDMI": "hdmi",
+        "Playqueue": "playqueue",
     }
 
     def __init__(

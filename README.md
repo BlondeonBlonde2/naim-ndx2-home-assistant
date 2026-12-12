@@ -1,8 +1,18 @@
-# Naim Media Player - Home Assistant Integration
+# Naim NDX2 Media Player - Home Assistant Integration (homelab fork)
 
-A Home Assistant custom component to control Naim audio devices (like the Naim Atom) over your local network. This
-integration provides full control of your Naim device including playback, volume, source selection, and real-time status
-updates via WebSocket connection.
+A fork of [jorourke/naim-atom-home-assistant](https://github.com/jorourke/naim-atom-home-assistant), adapted to a
+**Naim NDX2** streamer. Branch `homelab` starts at upstream **v0.7.0** (`d77c131`) and carries these changes:
+
+- Poll and push channel controls in the options flow (`poll_interval`, `poll_endpoints`, `push_enabled`). Default: `/power` +
+  `/nowplaying` once a minute, push socket on, `/levels` read once at startup (upstream: every 3 s). The NDX2's control server
+  shares its SoC with the audio pipeline, and the 3 s poll was implicated in Qobuz/Tidal Connect playback delays.
+- NDX2 defaults: device model "Naim NDX2", and a fallback source list equal to the inputs an NDX2 reports as selectable.
+
+The integration domain stays `naim_media_player`, so an existing config entry and its entities carry over unchanged.
+Licensed under Apache 2.0 like upstream; the files changed from upstream are `client.py`, `config_flow.py`, `const.py`,
+`manifest.json`, `media_player.py` and `translations/en.json` (see `git diff d77c131 homelab`).
+
+The upstream description follows.
 
 ## Features
 
@@ -105,7 +115,8 @@ To change which sources are visible after initial setup:
 
 ### Fully Tested
 
-- Naim Atom
+- Naim Atom (upstream)
+- Naim NDX2 (this fork)
 
 ### Should Work (Untested)
 

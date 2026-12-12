@@ -12,7 +12,7 @@ CONF_VOLUME_STEP = "volume_step"
 DEFAULT_VOLUME_STEP = 5
 CONF_SOURCES = "sources"
 CONF_SERIAL = "serial"
-DEFAULT_MODEL = "Naim Atom"
+DEFAULT_MODEL = "Naim NDX2"
 
 # ─── Poll / push channel controls (added 2026-09-27) ─────────────────────────
 # See ~/.kiro/homelab/steering/ndx2-streaming-polling-plan-2026-09-27.md

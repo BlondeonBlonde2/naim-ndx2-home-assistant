@@ -1,5 +1,5 @@
 {
-  "name": "Naim Media Player",
+  "name": "Naim NDX2 Media Player (homelab fork)",
   "content_in_root": false,
   "render_readme": true,
   "homeassistant": "2023.8.0"
