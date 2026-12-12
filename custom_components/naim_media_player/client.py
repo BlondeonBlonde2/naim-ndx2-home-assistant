@@ -27,6 +27,16 @@ _LOGGER = logging.getLogger(__name__)
 MAX_BUFFER_SIZE = 65536
 
 
+def _is_silent_live(nowplaying: dict[str, Any]) -> bool:
+    """True when /nowplaying describes a live input with no audio arriving.
+
+    An NDX2 on a live input (S/PDIF, optical, ...) reports transportState 2
+    (playing) whether or not anything upstream is sending audio; only
+    `audioPresent` tells the two apart. The push socket has no such field.
+    """
+    return str(nowplaying.get("live")) == "1" and str(nowplaying.get("audioPresent")) == "0"
+
+
 def _ms_to_seconds(value: Any) -> float | None:
     """Convert a device millisecond value (number or string) to seconds."""
     try:
@@ -67,6 +77,13 @@ class NaimClient:
         self._connected = False
         self._buffer = ""
         self._decoder = json.JSONDecoder()
+        # Silent live input (see _is_silent_live). Set by the poll; while set, pushed
+        # playing_state and position are dropped, because the device pushes
+        # "playing" and a moving playTime ~3-4 times a second with no audio. Cleared
+        # by a poll without the condition, or by a push from another source.
+        self._silent_live = False
+        self._silent_path: str | None = None
+        self._last_push_path: str | None = None
 
     @property
     def connected(self) -> bool:
@@ -201,6 +218,16 @@ class NaimClient:
             updates["position"] = _ms_to_seconds(nowplaying.get("transportPosition"))
             updates["image_url"] = nowplaying.get("artwork")
 
+            if _is_silent_live(nowplaying):
+                if not self._silent_live:
+                    _LOGGER.debug("Live input %s has no audio; reporting idle", nowplaying.get("source"))
+                self._silent_live = True
+                self._silent_path = self._last_push_path
+                updates["playing_state"] = MediaPlayerState.IDLE
+                updates["position"] = None
+            else:
+                self._silent_live = False
+
             # Passive inputs (Analogue, etc.) have no real track metadata, and the
             # device's nowplaying response intermittently omits "title" between polls
             # even while the source is unchanged — writing that through flickered the
@@ -311,8 +338,17 @@ class NaimClient:
         if "icon" in track_roles:
             updates["image_url"] = track_roles.get("icon")
 
+        path = track_roles.get("path") or state_data.get("mediaRoles", {}).get("path")
+        if self._silent_live and (
+            media_data.get("live") is False or (path and self._silent_path and path != self._silent_path)
+        ):
+            _LOGGER.debug("Push from another source (%s); live-input silence cleared", path)
+            self._silent_live = False
+        if path:
+            self._last_push_path = path
+
         playing_state = state_data.get("state")
-        if playing_state:
+        if playing_state and not self._silent_live:
             updates["playing_state"] = transport_string_to_ha_state(playing_state)
 
         duration_ms = state_data.get("status", {}).get("duration")
@@ -321,7 +357,7 @@ class NaimClient:
                 updates["duration"] = float(duration_ms) / 1000
 
         position_ms = all_state.get("playTime", {}).get("i64_")
-        if position_ms is not None:
+        if position_ms is not None and not self._silent_live:
             with contextlib.suppress(TypeError, ValueError):
                 updates["position"] = float(position_ms) / 1000
 
